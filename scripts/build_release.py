@@ -17,6 +17,7 @@ REQUIRED = {
     "payment_retry.py",
     "safe_http.py",
     "schedule.py",
+    "sweep.py",
     "tasks.py",
     "views.py",
     "views_api.py",
