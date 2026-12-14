@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from time import time_ns
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 from lnbits.db import POSTGRES, SQLITE, Connection, Database, dict_to_model
 from lnbits.helpers import urlsafe_short_hash
@@ -86,23 +86,27 @@ async def create_allowance(data: CreateAllowanceData) -> Allowance:
         INSERT INTO {db.references_schema}maintable
         (id, name, wallet, lightning_address, amount, currency,
          start_datetime, frequency_type, timezone_name, next_payment_date, memo,
-         active, end_datetime, created_at)
+         active, end_datetime, created_at,
+         kind, sweep_wallet, sweep_protect_minutes)
         VALUES (:id, :name, :wallet, :lightning_address, :amount, :currency,
          {db.timestamp_placeholder("start_datetime")}, :frequency_type, :timezone_name,
          {db.timestamp_placeholder("next_payment_date")}, :memo,
-         :active, NULL, {db.timestamp_placeholder("created_at")})
+         :active, NULL, {db.timestamp_placeholder("created_at")},
+         :kind, :sweep_wallet, :sweep_protect_minutes)
         """
     else:
         sql = f"""
         INSERT INTO {db.references_schema}maintable
         (id, name, wallet, lightning_address, amount, currency,
          start_datetime, frequency_type, timezone_name, next_payment_date, memo,
-         active, end_datetime, created_at)
+         active, end_datetime, created_at,
+         kind, sweep_wallet, sweep_protect_minutes)
         VALUES (:id, :name, :wallet, :lightning_address, :amount, :currency,
          {db.timestamp_placeholder("start_datetime")}, :frequency_type, :timezone_name,
          {db.timestamp_placeholder("next_payment_date")}, :memo,
          :active, {db.timestamp_placeholder("end_datetime")},
-         {db.timestamp_placeholder("created_at")})
+         {db.timestamp_placeholder("created_at")},
+         :kind, :sweep_wallet, :sweep_protect_minutes)
         """
 
     async with transaction(db) as conn:
@@ -136,6 +140,9 @@ async def create_allowance(data: CreateAllowanceData) -> Allowance:
                 "active": data.active,
                 "end_datetime": end_ts,
                 "created_at": created_ts or int(datetime.now().timestamp()),
+                "kind": data.kind,
+                "sweep_wallet": data.sweep_wallet,
+                "sweep_protect_minutes": data.sweep_protect_minutes,
             },
         )
     return Allowance(**data.model_dump())
@@ -206,6 +213,8 @@ async def update_allowance(data: CreateAllowanceData) -> Allowance:
         f"UPDATE {db.references_schema}maintable SET "
         "name = :name, lightning_address = :lightning_address, "
         "amount = :amount, currency = :currency, memo = :memo, active = :active, "
+        "sweep_wallet = :sweep_wallet, "
+        "sweep_protect_minutes = :sweep_protect_minutes, "
         "retry_after = NULL, retry_deadline = NULL, retry_count = 0, "
         f"end_datetime = {db.timestamp_placeholder('end')}, revision = revision + 1 "
         "WHERE id = :id AND revision = :revision AND retry_resume_date IS NULL",
@@ -218,6 +227,8 @@ async def update_allowance(data: CreateAllowanceData) -> Allowance:
             "currency": data.currency,
             "memo": data.memo,
             "active": data.active,
+            "sweep_wallet": data.sweep_wallet,
+            "sweep_protect_minutes": data.sweep_protect_minutes,
             "end": int(data.end_datetime.timestamp()) if data.end_datetime else None,
         },
     )
@@ -388,10 +399,25 @@ async def claim_payment(allowance: Allowance, payment_hash: str) -> bool:
     return result.rowcount == 1
 
 
+Outcome = Union[bool, Literal["empty"], None]
+
+
+def _outcome_record(outcome: Outcome) -> tuple[str, str]:
+    if outcome == "empty":
+        return "empty", "Nothing to sweep."
+    if outcome:
+        return "succeeded", "Payment succeeded."
+    return "failed", "Payment occurrence ended without success."
+
+
 async def finish_payment_attempt(
-    allowance: Allowance, next_date, outcome: Optional[bool] = None
+    allowance: Allowance, next_date, outcome: Outcome = None
 ) -> None:
-    """Atomically release this attempt and advance or finish its schedule."""
+    """Atomically release this attempt and advance or finish its schedule.
+
+    outcome is True (paid), False (failed), "empty" (a sweep found nothing to move)
+    or None (no history row).
+    """
     values = {
         "id": allowance.id,
         "hash": allowance.pending_payment_hash,
@@ -431,6 +457,7 @@ async def finish_payment_attempt(
         if result.rowcount == 1 and outcome is not None:
             from .payment_retry import payment_snapshot
 
+            label, message = _outcome_record(outcome)
             await conn.execute(
                 f"INSERT INTO {db.references_schema}payment_history "
                 "(id, allowance_id, scheduled_at, completed_at, outcome, "
@@ -446,23 +473,19 @@ async def finish_payment_attempt(
                     "id": allowance.id,
                     "due": values["due"],
                     "completed": int(datetime.now(timezone.utc).timestamp()),
-                    "outcome": "succeeded" if outcome else "failed",
+                    "outcome": label,
                     "snapshot": payment_snapshot(allowance),
                     "hash": allowance.pending_payment_hash,
                 },
             )
 
-            await _append_payment_log(
-                conn,
-                allowance,
-                "completion",
-                "succeeded" if outcome else "failed",
-                (
-                    "Payment succeeded."
-                    if outcome
-                    else "Payment occurrence ended without success."
-                ),
-            )
+            await _append_payment_log(conn, allowance, "completion", label, message)
+
+
+async def record_payment_log(allowance: Allowance, stage, code, message) -> None:
+    """Add one diagnostic line to the allowance's current occurrence."""
+    async with transaction(db) as conn:
+        await _append_payment_log(conn, allowance, stage, code, message)
 
 
 async def get_payment_history(allowance_id: str, limit: int = 50, offset: int = 0):

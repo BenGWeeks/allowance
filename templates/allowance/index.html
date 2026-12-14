@@ -68,7 +68,7 @@
                 <div class="text-caption text-grey">Amount</div>
                 <div><span v-text="selectedHistoryPayment.details.amount"></span> <span v-text="selectedHistoryPayment.details.currency || 'sats'"></span></div>
                 <div class="text-caption text-grey q-mt-sm">Recipient</div>
-                <div v-text="selectedHistoryPayment.details.lightning_address"></div>
+                <div v-text="recipientLabel(selectedHistoryPayment.details)"></div>
                 <div class="text-caption text-grey q-mt-sm">Message</div>
                 <div v-text="selectedHistoryPayment.details.memo || 'None'"></div>
                 <div v-if="selectedHistoryPayment.details_changed" class="text-caption q-mt-sm" data-cy="details-changed">The allowance has been edited since. Paying this now sends <span v-text="describeDetails(currentDetails())"></span>.</div>
@@ -167,8 +167,12 @@
           <template v-slot:body="props">
             <q-tr :props="props">
               <q-td v-for="col in props.cols" :key="col.name" :props="props">
-                <span v-if="col.name == 'amount'">
-                  <span v-text="col.value"></span> <span v-text="props.row.currency || 'sats'"></span>
+                <span v-if="col.name == 'name'">
+                  <span v-text="col.value"></span>
+                  <q-badge v-if="props.row.kind === 'sweep'" color="secondary" class="q-ml-xs" label="Sweep" data-cy="sweep-badge"></q-badge>
+                </span>
+                <span v-else-if="col.name == 'amount'">
+                  <span v-if="props.row.kind === 'sweep'">up to </span><span v-text="col.value"></span> <span v-text="props.row.currency || 'sats'"></span>
                   <span v-if="props.row.frequency_type == 'per_second'" class="text-caption text-grey">
                     (every 10 seconds, 6 payments total)
                   </span>
@@ -354,12 +358,30 @@
   <q-dialog v-model="formDialog.show" @hide="closeFormDialog">
     <q-card class="q-pa-lg q-pt-xl" style="width: 500px">
       <q-form @submit.prevent="saveAllowance" class="q-gutter-md" ref="allowanceForm" no-error-focus>
-        <div v-if="!formDialog.data.id" class="q-mb-md text-body2">
+        <div v-if="!formDialog.data.id && isSweep" class="q-mb-md text-body2">
+          Regularly move what is left in one of your wallets into another of your wallets. Only sats that were there before the sweep time are moved.
+        </div>
+        <div v-else-if="!formDialog.data.id" class="q-mb-md text-body2">
           Set up regular scheduled payments to automatically send Bitcoin to a recipient's Lightning address on your chosen schedule.
         </div>
         <div v-else class="q-mb-md text-body2">
-          Edit the settings for this scheduled payment allowance.
+          Edit the settings for this <span v-text="isSweep ? 'sweep' : 'scheduled payment allowance'"></span>.
         </div>
+
+        <q-select
+          filled
+          dense
+          v-model="formDialog.data.kind"
+          :options="kindOptions"
+          option-label="label"
+          option-value="value"
+          emit-value
+          map-options
+          label="Type *"
+          :hint="formDialog.data.id ? 'The type cannot be changed after creation' : 'Pay a Lightning address, or sweep a wallet into another of your wallets'"
+          :disable="!!formDialog.data.id"
+          data-cy="kind-select"
+        ></q-select>
 
         <q-input
           filled
@@ -381,12 +403,30 @@
           option-value="id"
           emit-value
           map-options
-          label="Wallet to send funds from *"
-          hint="The wallet that will send the allowance payments"
+          :label="isSweep ? 'Wallet to sweep from *' : 'Wallet to send funds from *'"
+          :hint="isSweep ? 'The wallet whose remaining balance is moved' : 'The wallet that will send the allowance payments'"
           :rules="[val => !!val || 'Wallet is required']"
+          data-cy="wallet-select"
+        ></q-select>
+
+        <q-select
+          v-if="isSweep"
+          filled
+          dense
+          v-model="formDialog.data.sweep_wallet"
+          :options="sweepDestinations"
+          option-label="name"
+          option-value="id"
+          emit-value
+          map-options
+          label="Sweep into *"
+          hint="Another wallet of this account. Sweeps never leave your account."
+          :rules="[val => !!val || 'Choose the wallet to sweep into']"
+          data-cy="sweep-wallet-select"
         ></q-select>
 
         <q-input
+          v-if="!isSweep"
           filled
           dense
           v-model.trim="formDialog.data.lightning_address"
@@ -404,8 +444,8 @@
           dense
           v-model.trim="formDialog.data.memo"
           label="Message (optional)"
-          placeholder="e.g., Weekly pocket money"
-          hint="The message the recipient will see with each payment"
+          :placeholder="isSweep ? 'e.g., Unspent allowance returned to Fund' : 'e.g., Weekly pocket money'"
+          :hint="isSweep ? 'Shown with the sweep in the transaction history of both wallets' : 'The message the recipient will see with each payment'"
           maxlength="255"
         ></q-input>
 
@@ -416,16 +456,17 @@
               dense
               v-model.number="formDialog.data.amount"
               type="number"
-              label="Amount *"
+              :label="isSweep ? 'Sweep at most (sats) *' : 'Amount *'"
+              data-cy="amount-input"
               :rules="[val => val > 0 || 'Amount must be greater than 0']"
               :min="formDialog.data.currency === 'sats' ? '1' : '0.01'"
               :step="formDialog.data.currency === 'sats' ? '1' : '0.01'"
               input-style="text-align: left"
-              :hint="formDialog.data.currency && formDialog.data.currency !== 'sats' && fiatRates[formDialog.data.currency] ? (formDialog.data.amount || 0) + ' ' + formDialog.data.currency + ' = ' + Math.round((formDialog.data.amount || 0) * fiatRates[formDialog.data.currency]) + ' sats (actual conversion calculated at the time of sending)' : 'The amount to send with each payment'"
+              :hint="isSweep ? 'The most one sweep may move; anything above it stays in the wallet' : formDialog.data.currency && formDialog.data.currency !== 'sats' && fiatRates[formDialog.data.currency] ? (formDialog.data.amount || 0) + ' ' + formDialog.data.currency + ' = ' + Math.round((formDialog.data.amount || 0) * fiatRates[formDialog.data.currency]) + ' sats (actual conversion calculated at the time of sending)' : 'The amount to send with each payment'"
             >
             </q-input>
           </div>
-          <div class="col-auto" style="width: 100px">
+          <div v-if="!isSweep" class="col-auto" style="width: 100px">
             <q-select
               filled
               dense
@@ -441,12 +482,40 @@
           </div>
         </div>
 
+        <q-input
+          v-if="isSweep"
+          filled
+          dense
+          v-model.number="formDialog.data.sweep_protect_minutes"
+          type="number"
+          min="0"
+          max="10080"
+          step="1"
+          label="Leave sats received in the last N minutes"
+          hint="Sats that arrived this many minutes before the sweep time stay in the wallet. Sats that arrive at or after it always stay."
+          :rules="[val => (Number.isInteger(val) && val >= 0 && val <= 10080) || 'Whole minutes from 0 to 10080']"
+          data-cy="sweep-protect-input"
+        ></q-input>
+
+        <q-select
+          filled
+          dense
+          v-model="formDialog.data.timezone_name"
+          :options="timezoneChoices"
+          use-input
+          input-debounce="0"
+          @filter="filterTimezones"
+          label="Time zone *"
+          :hint="formDialog.data.id ? 'The time zone cannot be changed after creation' : 'Start time and every repeat follow this zone, including summer time'"
+          :rules="[val => !!val || 'Time zone is required']"
+          :disable="!!formDialog.data.id"
+          data-cy="timezone-select"
+        ></q-select>
+
         <q-select
           filled
           dense
           v-model="formDialog.data.frequency_type"
-          :hint="'Schedule timezone: ' + (formDialog.data.timezone_name || 'UTC')"
-          persistent-hint
           :options="frequencyOptions"
           label="Frequency *"
           option-label="label"

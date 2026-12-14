@@ -14,6 +14,11 @@ from pydantic import (
     model_validator,
 )
 
+# "payment" pays a Lightning address; "sweep" moves a wallet's old balance into
+# another wallet of the same LNbits account.
+Kind = Literal["payment", "sweep"]
+SWEEP_PROTECT_MAX_MINUTES = 7 * 24 * 60
+
 
 class CreateAllowanceData(BaseModel):
     id: Optional[str] = ""
@@ -33,6 +38,9 @@ class CreateAllowanceData(BaseModel):
     lnurlpay: Optional[str] = None  # Retained for legacy records.
     total: float = 0
     created_at: Optional[datetime] = None
+    kind: Kind = "payment"
+    sweep_wallet: Optional[str] = None
+    sweep_protect_minutes: int = 0
 
     @field_validator(
         "start_datetime", "next_payment_date", "end_datetime", "created_at"
@@ -69,6 +77,9 @@ class Allowance(BaseModel):
     lnurlpay: Optional[str] = None  # Retained for legacy records.
     total: Optional[float] = 0
     created_at: Optional[datetime] = None
+    kind: Kind = "payment"
+    sweep_wallet: Optional[str] = None
+    sweep_protect_minutes: int = 0
     pending_payment_hash: Optional[str] = None
     retry_count: int = 0
     retry_after: Optional[datetime] = None
@@ -136,6 +147,13 @@ class AllowanceUpdateRequest(BaseModel):
     end_datetime: Optional[datetime] = None
     frequency_type: Optional[Frequency] = None
     timezone_name: Optional[constr(strict=True, max_length=100)] = None
+    kind: Optional[Kind] = None
+    sweep_wallet: Optional[
+        constr(strict=True, strip_whitespace=True, min_length=1, max_length=64)
+    ] = None
+    sweep_protect_minutes: Optional[
+        conint(strict=True, ge=0, le=SWEEP_PROTECT_MAX_MINUTES)
+    ] = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -196,15 +214,33 @@ class AllowanceCreateRequest(AllowanceUpdateRequest):
     timezone_name: constr(strict=True, max_length=100) = "UTC"
     revision: Optional[conint(strict=True, ge=0)] = None
     name: constr(strict=True, strip_whitespace=True, min_length=1, max_length=200)
-    lightning_address: constr(
-        strict=True, strip_whitespace=True, min_length=1, max_length=2048
-    )
+    lightning_address: Optional[
+        constr(strict=True, strip_whitespace=True, min_length=1, max_length=2048)
+    ] = None
     amount: float
     currency: constr(strict=True, pattern=r"^(sats|satoshis|[A-Za-z]{3})$") = "sats"
     memo: constr(strict=True, max_length=1000) = ""
     active: StrictBool = True
     start_datetime: datetime
     frequency_type: Frequency = "daily"
+    kind: Kind = "payment"
+    sweep_protect_minutes: conint(strict=True, ge=0, le=SWEEP_PROTECT_MAX_MINUTES) = 0
+
+    @model_validator(mode="after")
+    def fields_match_kind(self):
+        if self.kind == "sweep":
+            if self.lightning_address is not None:
+                raise ValueError("A sweep has no Lightning address")
+            if not self.sweep_wallet:
+                raise ValueError("A sweep needs a destination wallet")
+            if self.currency not in ("sats", "satoshis"):
+                raise ValueError("A sweep amount is in sats")
+        else:
+            if not self.lightning_address:
+                raise ValueError("lightning_address is required")
+            if self.sweep_wallet is not None or self.sweep_protect_minutes:
+                raise ValueError("Only a sweep has a destination wallet")
+        return self
 
 
 class PaymentRetryRequest(BaseModel):

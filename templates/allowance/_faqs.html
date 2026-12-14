@@ -29,6 +29,13 @@
         <p class="q-mb-none">Older entries without saved payment details cannot be verified for a safe payment. Submitted payments require operator verification before resending. Check wallet history before confirming any payment you may already have made separately.</p>
       </q-card-section>
     </q-expansion-item>
+    <q-expansion-item label="What does Sweep remaining balance do?">
+      <q-card-section class="text-body2">
+        <p>At each scheduled time it moves what is left in one of your wallets into another wallet of the same account, for example unspent allowance back to the wallet that funds it. It never pays a Lightning address or anyone else's wallet, and the destination is checked again at every sweep.</p>
+        <p>Only sats that were in the wallet before the scheduled time are moved. Sats that arrive at or after it stay, even if the sweep runs late, so a top-up shortly after the sweep time is never swept. "Leave sats received in the last N minutes" keeps recent arrivals too. "Sweep at most" caps each sweep.</p>
+        <p class="q-mb-none">When there is nothing to move, the occurrence shows Nothing to sweep and no payment is made. Choose the same time zone as any schedule the sweep must run before.</p>
+      </q-card-section>
+    </q-expansion-item>
     <q-expansion-item label="Does Check payment status send another payment?">
       <q-card-section class="text-body2">
         No. It checks the existing submitted payment. It is unavailable when there is no pending payment to inspect. Refresh history also only reads records; it never sends funds.

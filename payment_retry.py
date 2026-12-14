@@ -5,15 +5,17 @@ from datetime import datetime, timedelta, timezone
 
 from .models import Allowance
 
+PAYMENT_DETAILS = ("amount", "currency", "lightning_address", "memo")
+# Only sweeps record their extra fields, so the stored details of every existing
+# payment occurrence stay byte-identical and never read as "details changed".
+SWEEP_DETAILS = ("kind", "sweep_wallet", "sweep_protect_minutes")
+
 
 def payment_snapshot(allowance: Allowance) -> str:
-    return json.dumps(
-        {
-            key: getattr(allowance, key)
-            for key in ("amount", "currency", "lightning_address", "memo")
-        },
-        sort_keys=True,
-    )
+    keys: tuple[str, ...] = PAYMENT_DETAILS
+    if getattr(allowance, "kind", "payment") == "sweep":
+        keys += SWEEP_DETAILS
+    return json.dumps({key: getattr(allowance, key) for key in keys}, sort_keys=True)
 
 
 DETAILS_CHANGED = (

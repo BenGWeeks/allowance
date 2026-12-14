@@ -76,6 +76,18 @@
           &lt;string&gt;}' -H "Content-type: application/json" -H "X-Api-Key:
           <span v-text="g.user.wallets[0].adminkey"></span>"
         </code>
+        <h5 class="text-caption q-mt-sm q-mb-none">Sweep (body)</h5>
+        <code
+          >{"name": &lt;string&gt;, "kind": "sweep", "sweep_wallet":
+          &lt;id of another wallet of the same account&gt;, "amount": &lt;most
+          sats per sweep&gt;, "sweep_protect_minutes": &lt;0 to 10080&gt;,
+          "frequency_type": &lt;string&gt;, "timezone_name": &lt;IANA zone&gt;,
+          "start_datetime": &lt;ISO datetime&gt;}</code
+        >
+        <p class="text-caption q-mt-xs q-mb-none">
+          Use the admin key of the wallet to sweep from. A sweep has no
+          lightning_address and is in sats. The type cannot change later.
+        </p>
       </q-card-section>
     </q-card>
   </q-expansion-item>

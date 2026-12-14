@@ -18,6 +18,8 @@ bash tests/run_release_tests.sh
 python3 tests/test_release_builder.py
 ----
 
+`tests/unit/test_sweep_integration.py` runs sweeps against LNbits' own payment code: it migrates LNbits' database in the disposable container, creates an account with Fund and allowance wallets, credits them and checks balances after each sweep. It runs only in the disposable SQLite or PostgreSQL test containers and skips elsewhere. Internal invoices never reach a funding source, so it needs no network.
+
 The PostgreSQL and release checks use disposable FakeWallet containers and internal Docker networks. Release checks exercise LNbits' native installer, fresh installation, upgrades, cached modules and schema preservation. See link:releasing.md[release preparation] for their scope. CI in `.github/workflows/api-unit-tests.yml` runs regressions and installation checks against the declared minimum, pinned stable and discovered latest stable LNbits versions, plus PostgreSQL and quality checks.
 
 == Browser checks on development

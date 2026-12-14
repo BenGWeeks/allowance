@@ -28,6 +28,7 @@ from .crud import (
 from .models import Allowance
 from .safe_http import PrivateLNURLAddressError, get_public_json, validate_url
 from .schedule import next_occurrence
+from .sweep import SweepResult, execute_sweep, resolve_sweep_claim
 
 
 def lightning_address_url(lightning_address: str) -> str:
@@ -92,6 +93,9 @@ _PAYMENT_STAGES = {
     "invoice_request": "The recipient could not provide an invoice.",
     "invoice_validation": "The invoice failed validation.",
     "payment_submission": "LNbits could not complete the payment attempt.",
+    "sweep_destination": "The sweep wallets could not be checked.",
+    "sweep_balance": "The balance to sweep could not be worked out.",
+    "sweep_invoice": "The destination wallet could not create an invoice.",
 }
 
 
@@ -129,6 +133,30 @@ def payment_diagnostic(stage: str, error: Exception) -> tuple[str, str]:
     return stage + "_failed", _PAYMENT_STAGES[stage]
 
 
+async def due_attempt(allowance: Allowance, load, pending=None) -> tuple[bool, Any]:
+    """Opening checks shared by payments and sweeps.
+
+    Return (True, None) when a new attempt may start, otherwise (False, result).
+    A claimed occurrence is settled by `pending` (default: reconcile_payment).
+    """
+    current = await load(allowance.id)
+    if current is None or current.next_payment_date != allowance.next_payment_date:
+        return False, None
+    allowance.pending_payment_hash = current.pending_payment_hash
+    if allowance.pending_payment_hash:
+        return False, await (pending or reconcile_payment)(allowance)
+    if current.revision != allowance.revision or not current.active:
+        return False, None
+    now = datetime.now(timezone.utc)
+    if current.next_payment_date > now or (
+        current.retry_after and current.retry_after > now
+    ):
+        return False, None
+    if current.retry_deadline and now >= current.retry_deadline:
+        return False, False
+    return True, None
+
+
 async def execute_lightning_address_payment(  # noqa: C901
     allowance: Allowance,
 ) -> bool | None:
@@ -136,21 +164,9 @@ async def execute_lightning_address_payment(  # noqa: C901
     Return True/False for a terminal result, None while pending or retrying.
     """
 
-    current = await get_allowance(allowance.id)
-    if current is None or current.next_payment_date != allowance.next_payment_date:
-        return None
-    allowance.pending_payment_hash = current.pending_payment_hash
-    if allowance.pending_payment_hash:
-        return await reconcile_payment(allowance)
-    if current.revision != allowance.revision or not current.active:
-        return None
-    now = datetime.now(timezone.utc)
-    if current.next_payment_date > now or (
-        current.retry_after and current.retry_after > now
-    ):
-        return None
-    if current.retry_deadline and now >= current.retry_deadline:
-        return False
+    ready, result = await due_attempt(allowance, get_allowance)
+    if not ready:
+        return result
 
     stage = "currency_conversion"
     try:
@@ -349,9 +365,23 @@ async def reconcile_payment(allowance: Allowance, refresh: bool = False) -> bool
     return None if updated is False else False
 
 
+async def settle_claim(allowance: Allowance) -> bool | None:
+    """Settle an occurrence that already holds a claim, without paying again."""
+    if allowance.kind == "sweep":
+        return await resolve_sweep_claim(allowance, refresh=True)
+    return await reconcile_payment(allowance, refresh=True)
+
+
+async def start_attempt(allowance: Allowance) -> SweepResult:
+    if allowance.kind == "sweep":
+        return await execute_sweep(allowance)
+    return await execute_lightning_address_payment(allowance)
+
+
 async def process_allowance(allowance: Allowance, current_time: datetime):
+    success: SweepResult
     if allowance.pending_payment_hash:
-        success = await reconcile_payment(allowance, refresh=True)
+        success = await settle_claim(allowance)
     else:
         if not allowance.active or current_time < allowance.start_datetime:
             return
@@ -367,7 +397,7 @@ async def process_allowance(allowance: Allowance, current_time: datetime):
             return
         if allowance.retry_after and current_time < allowance.retry_after:
             return
-        success = await execute_lightning_address_payment(allowance)
+        success = await start_attempt(allowance)
     if success is None:
         return
     after = datetime.now(timezone.utc)

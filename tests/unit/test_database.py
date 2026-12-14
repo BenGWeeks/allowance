@@ -51,6 +51,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         await migrations.m007_retry_and_local_schedule(self.database)
         await migrations.m008_payment_logs(self.database)
         await migrations.m009_occurrence_retries(self.database)
+        await migrations.m010_sweep(self.database)
 
     async def asyncTearDown(self):
         if self.database.type == POSTGRES:
@@ -1412,3 +1413,162 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 await tasks.process_allowance(current, datetime.now(timezone.utc))
             pay.assert_awaited_once()
         self.assertGreater((await crud.get_allowance(row.id)).next_payment_date, now)
+
+    async def maintable_columns(self):
+        if self.database.type == POSTGRES:
+            rows = await self.database.fetchall(
+                "SELECT column_name AS name FROM information_schema.columns "
+                "WHERE table_schema = :schema AND table_name = 'maintable'",
+                {"schema": self.database.schema},
+            )
+        else:
+            rows = await self.database.fetchall("PRAGMA table_info(maintable)")
+        return {row["name"] for row in rows}
+
+    async def test_sweep_columns_persist_and_old_rows_read_as_payments(self):
+        start = datetime(2090, 1, 6, 8, 55, tzinfo=timezone.utc)
+        payment = await crud.create_allowance(
+            CreateAllowanceData(
+                name="Top-up",
+                wallet="fund-wallet",
+                lightning_address="recipient@example.invalid",
+                amount=25000,
+                start_datetime=start,
+                next_payment_date=start,
+                frequency_type="weekly",
+                memo="",
+            )
+        )
+        swept = await crud.create_allowance(
+            CreateAllowanceData(
+                name="sweep:0123456789ab",
+                wallet="allowance-wallet",
+                kind="sweep",
+                sweep_wallet="fund-wallet",
+                sweep_protect_minutes=180,
+                lightning_address="",
+                amount=100000,
+                start_datetime=start,
+                next_payment_date=start,
+                frequency_type="weekly",
+                timezone_name="Europe/London",
+                memo="Unspent allowance returned to Fund",
+            )
+        )
+        loaded = await crud.get_allowance(payment.id)
+        self.assertEqual(
+            (loaded.kind, loaded.sweep_wallet, loaded.sweep_protect_minutes),
+            ("payment", None, 0),
+        )
+        loaded = await crud.get_allowance(swept.id)
+        self.assertEqual(
+            (loaded.kind, loaded.sweep_wallet, loaded.sweep_protect_minutes),
+            ("sweep", "fund-wallet", 180),
+        )
+        self.assertEqual(loaded.lightning_address, "")
+        data = CreateAllowanceData(
+            **{
+                **loaded.model_dump(),
+                "sweep_wallet": "other-fund",
+                "sweep_protect_minutes": 30,
+            }
+        )
+        await crud.update_allowance(data)
+        loaded = await crud.get_allowance(swept.id)
+        self.assertEqual(
+            (loaded.sweep_wallet, loaded.sweep_protect_minutes), ("other-fund", 30)
+        )
+        # A row written by 1.2.4 (no new columns named) reads as a payment.
+        await self.database.execute(
+            f"INSERT INTO {self.database.references_schema}maintable "
+            "(id, name, wallet, lightning_address, amount, currency, start_datetime, "
+            "frequency_type, next_payment_date, memo, active, created_at) VALUES "
+            "('legacy', 'Legacy', 'w', 'a@example.invalid', 1, 'sats', "
+            f"{self.database.timestamp_placeholder('start')}, 'weekly', "
+            f"{self.database.timestamp_placeholder('start')}, '', true, "
+            f"{self.database.timestamp_placeholder('start')})",
+            {"start": int(start.timestamp())},
+        )
+        legacy = await crud.get_allowance("legacy")
+        self.assertEqual(
+            (legacy.kind, legacy.sweep_wallet, legacy.sweep_protect_minutes),
+            ("payment", None, 0),
+        )
+        self.assertEqual(
+            {row.id for row in await crud.get_all_active_allowances()},
+            {payment.id, swept.id, "legacy"},
+        )
+
+    async def test_empty_sweep_is_recorded_and_advances_the_schedule(self):
+        start = datetime(2020, 1, 6, 8, 55, tzinfo=timezone.utc)
+        row = await crud.create_allowance(
+            CreateAllowanceData(
+                name="sweep:0123456789ab",
+                wallet="allowance-wallet",
+                kind="sweep",
+                sweep_wallet="fund-wallet",
+                lightning_address="",
+                amount=100000,
+                start_datetime=start,
+                next_payment_date=start,
+                frequency_type="weekly",
+                memo="",
+            )
+        )
+        row = await crud.get_allowance(row.id)
+        next_date = start + timedelta(days=7)
+        await crud.finish_payment_attempt(row, next_date, "empty")
+        loaded = await crud.get_allowance(row.id)
+        self.assertEqual(loaded.next_payment_date, next_date)
+        self.assertIsNone(loaded.pending_payment_hash)
+        history = await crud.get_payment_history(row.id)
+        self.assertEqual([h["outcome"] for h in history], ["empty"])
+        self.assertIsNone(history[0]["payment_hash"])
+        logs = await crud.get_payment_logs(row.id)
+        self.assertEqual(
+            [(log["code"], log["message"]) for log in logs],
+            [("empty", "Nothing to sweep.")],
+        )
+        # Only failed or skipped occurrences can be paid again.
+        from lnbits.extensions.allowance.payment_retry import retry_block_reason
+
+        self.assertEqual(
+            retry_block_reason(
+                loaded, {**history[0], "current": False}, datetime.now(timezone.utc)
+            ),
+            "Only failed or skipped occurrences can be paid.",
+        )
+
+    async def test_payment_log_is_recorded_for_the_occurrence(self):
+        allowance = await self.history_fixture()
+        await crud.record_payment_log(
+            allowance, "sweep", "swept", "Swept 3000 sats to wallet Fund."
+        )
+        logs = await crud.get_payment_logs(allowance.id)
+        self.assertEqual(logs[0]["code"], "swept")
+        self.assertEqual(
+            logs[0]["scheduled_at"], int(allowance.next_payment_date.timestamp())
+        )
+
+    async def test_sweep_migration_failure_rolls_back_and_can_retry(self):
+        columns = ("kind", "sweep_wallet", "sweep_protect_minutes")
+        for column in columns:
+            await self.database.execute(
+                f"ALTER TABLE {self.database.references_schema}maintable "
+                f"DROP COLUMN {column}"
+            )
+        execute = migrations._MigrationConnection.execute
+
+        async def fail_last(connection, query, values=None):
+            if "sweep_protect_minutes" in query:
+                raise RuntimeError("Injected sweep migration failure")
+            return await execute(connection, query, values)
+
+        with patch.object(migrations._MigrationConnection, "execute", fail_last):
+            async with self.database.connect() as connection:
+                with self.assertRaisesRegex(RuntimeError, "Injected sweep"):
+                    await migrations.m010_sweep(connection)
+        self.assertFalse(set(columns) & await self.maintable_columns())
+        async with self.database.connect() as connection:
+            await migrations.m010_sweep(connection)
+        self.assertTrue(set(columns) <= await self.maintable_columns())

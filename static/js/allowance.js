@@ -13,7 +13,7 @@ window.app = Vue.createApp({
       historyDialog: {show: false, rows: [], selectedId: null, allowance: null, loading: false, error: false},
       historyColumns: [
         {name: 'scheduled', label: 'Scheduled payment', field: row => this.formatDatetime(new Date(row.scheduled_at * 1000).toISOString()), align: 'left'},
-        {name: 'amount', label: 'Amount', field: row => row.details ? `${row.details.amount} ${row.details.currency || 'sats'}` : 'Not recorded', align: 'right'},
+        {name: 'amount', label: 'Amount', field: row => row.details ? `${row.details.kind === 'sweep' ? 'up to ' : ''}${row.details.amount} ${row.details.currency || 'sats'}` : 'Not recorded', align: 'right'},
         {name: 'status', label: 'Status', field: 'outcome', align: 'left'},
         {name: 'actions', label: '', field: 'id', align: 'right'}
       ],
@@ -30,7 +30,7 @@ window.app = Vue.createApp({
             if (isNaN(numB)) return -1;
             return numA - numB;
           }},
-          {name: 'lightning_address', align: 'left', label: 'Recipient', field: 'lightning_address', sortable: true},
+          {name: 'lightning_address', align: 'left', label: 'Recipient', field: row => this.recipientLabel(row), sortable: true},
           {name: 'frequency_type', align: 'left', label: 'Frequency', field: 'frequency_type', sortable: true, sort: (a, b) => {
             const order = ['once', 'minutely', 'hourly', 'daily', 'weekly', 'monthly', 'yearly']
             return order.indexOf(a) - order.indexOf(b)
@@ -58,6 +58,11 @@ window.app = Vue.createApp({
         loading: false,
         data: {}
       },
+      kindOptions: [
+        {label: 'Scheduled payment', value: 'payment'},
+        {label: 'Sweep remaining balance', value: 'sweep'}
+      ],
+      timezoneChoices: [],
       frequencyOptions: [
         {label: 'Once', value: 'once'},
         {label: 'Minutely', value: 'minutely'},
@@ -153,9 +158,22 @@ window.app = Vue.createApp({
     },
     currentDetails() {
       const allowance = this.historyDialog.allowance || {}
-      return {amount: allowance.amount, currency: allowance.currency, lightning_address: allowance.lightning_address, memo: allowance.memo}
+      return {amount: allowance.amount, currency: allowance.currency, lightning_address: allowance.lightning_address, memo: allowance.memo,
+        kind: allowance.kind, sweep_wallet: allowance.sweep_wallet}
+    },
+    walletName(walletId) {
+      const wallet = (this.g?.user?.wallets || []).find(wallet => wallet.id === walletId)
+      return wallet ? wallet.name : 'another wallet'
+    },
+    recipientLabel(details) {
+      if (!details) return ''
+      return details.kind === 'sweep' ? `to wallet ${this.walletName(details.sweep_wallet)}` : details.lightning_address
     },
     describeDetails(details) {
+      if (details.kind === 'sweep') {
+        return `up to ${details.amount} sats ${this.recipientLabel(details)}` +
+          (details.memo ? ` with the message "${details.memo}"` : ' with no message')
+      }
       return `${details.amount} ${details.currency || 'sats'} to ${details.lightning_address}` +
         (details.memo ? ` with the message "${details.memo}"` : ' with no message')
     },
@@ -163,7 +181,23 @@ window.app = Vue.createApp({
       if (this.isUpcoming(row)) return 'Next payment'
       if (this.endsBefore(row)) return 'Not sent · allowance ends first'
       if (row.current) return this.paymentState(this.historyDialog.allowance)
-      return {succeeded: 'Paid', failed: 'Failed — automatic retries ended', skipped: 'Skipped'}[row.outcome] || row.outcome
+      return {succeeded: 'Paid', failed: 'Failed — automatic retries ended', skipped: 'Skipped', empty: 'Nothing to sweep'}[row.outcome] || row.outcome
+    },
+    allTimezones() {
+      let zones = []
+      try {
+        zones = Intl.supportedValuesOf('timeZone')
+      } catch (_) {
+        zones = []
+      }
+      const current = this.formDialog.data.timezone_name
+      return [...new Set(['UTC', ...zones, ...(current ? [current] : [])])]
+    },
+    filterTimezones(value, update) {
+      update(() => {
+        const needle = (value || '').toLowerCase().replace(/ /g, '_')
+        this.timezoneChoices = this.allTimezones().filter(zone => zone.toLowerCase().includes(needle))
+      })
     },
     compactOccurrenceState(row) {
       const label = this.occurrenceState(row)
@@ -284,14 +318,18 @@ window.app = Vue.createApp({
       const fiveMinutesFromNow = new Date(Date.now() + 5 * 60 * 1000)
       const defaultStart = this.toQuasarDatetimeString(fiveMinutesFromNow)
       this.formDialog.data = {
+        kind: 'payment',
         memo: '',
         wallet: this.g.user.wallets[0].id,
+        sweep_wallet: null,
+        sweep_protect_minutes: 0,
         currency: 'sats',
         frequency_type: 'weekly',
         timezone_name: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         active: true,
         start_datetime: defaultStart
       }
+      this.timezoneChoices = this.allTimezones()
       this.formDialog.show = true
 
     },
@@ -306,9 +344,19 @@ window.app = Vue.createApp({
       }
       
       const errors = []
+      const sweep = this.formDialog.data.kind === 'sweep'
       if (!this.formDialog.data.name) errors.push('Description is required')
       if (!this.formDialog.data.wallet) errors.push('Wallet is required')
-      if (!this.formDialog.data.lightning_address) errors.push('Lightning address is required')
+      if (sweep) {
+        if (!this.formDialog.data.sweep_wallet) errors.push('Choose the wallet to sweep into')
+        if (this.formDialog.data.sweep_wallet === this.formDialog.data.wallet) errors.push('Sweep into a different wallet')
+        const minutes = this.formDialog.data.sweep_protect_minutes
+        if (!Number.isInteger(minutes) || minutes < 0 || minutes > 10080) errors.push('Minutes to leave must be a whole number from 0 to 10080')
+        if (!Number.isInteger(this.formDialog.data.amount)) errors.push('The sweep limit must be whole sats')
+      } else if (!this.formDialog.data.lightning_address) {
+        errors.push('Lightning address is required')
+      }
+      if (!this.formDialog.data.timezone_name) errors.push('Time zone is required')
       if (!this.formDialog.data.amount || this.formDialog.data.amount <= 0) errors.push('Amount must be greater than 0')
       if (!this.formDialog.data.frequency_type) errors.push('Frequency is required')
       if (!this.formDialog.data.start_datetime) errors.push('Start date & time is required')
@@ -375,16 +423,24 @@ window.app = Vue.createApp({
         name: data.name,  // Keep name field as expected by backend
         memo: data.memo ?? '',
         wallet: data.wallet,
-        lightning_address: data.lightning_address,
         amount: amount,  // Store the original amount (0.02 for GBP, 10 for sats)
         currency: data.currency || 'sats',
         active: Boolean(data.active),  // Ensure boolean type
         end_datetime: data.end_datetime ? new Date(data.end_datetime.replace(' ', 'T')).toISOString() : null
       }
+      if (data.kind === 'sweep') {
+        // A sweep pays another wallet of this account: no Lightning address, sats only.
+        backendData.currency = 'sats'
+        backendData.sweep_wallet = data.sweep_wallet
+        backendData.sweep_protect_minutes = data.sweep_protect_minutes
+      } else {
+        backendData.lightning_address = data.lightning_address
+      }
 
-      // Only include start_datetime and frequency_type when creating (not updating)
-      // These fields are locked after creation
+      // Only include type, start_datetime, frequency_type and time zone when
+      // creating (not updating). These fields are locked after creation
       if (!data.id) {
+        backendData.kind = data.kind || 'payment'
         backendData.frequency_type = data.frequency_type
         backendData.timezone_name = data.timezone_name
         backendData.start_datetime = data.start_datetime ? new Date(data.start_datetime.replace(' ', 'T')).toISOString() : new Date().toISOString()
@@ -472,8 +528,11 @@ window.app = Vue.createApp({
       this.formDialog.data = {
         id: clonedData.id,
         revision: clonedData.revision,
+        kind: clonedData.kind || 'payment',
         name: clonedData.name,
         wallet: clonedData.wallet,
+        sweep_wallet: clonedData.sweep_wallet || null,
+        sweep_protect_minutes: clonedData.sweep_protect_minutes || 0,
         lightning_address: clonedData.lightning_address,
         amount: clonedData.amount,  // Amount is already in the correct format (0.02 for GBP, 10 for sats)
         currency: clonedData.currency,
@@ -737,6 +796,12 @@ window.app = Vue.createApp({
     }
   },
   computed: {
+    isSweep() {
+      return this.formDialog.data.kind === 'sweep'
+    },
+    sweepDestinations() {
+      return (this.g?.user?.wallets || []).filter(wallet => wallet.id !== this.formDialog.data.wallet)
+    },
     selectedHistoryPayment() {
       return this.historyDialog.rows.find(row => row.id === this.historyDialog.selectedId) || null
     },
@@ -758,6 +823,11 @@ window.app = Vue.createApp({
     }
   },
   watch: {
+    'formDialog.data.wallet': function(newVal) {
+      if (newVal && this.formDialog.data.sweep_wallet === newVal) {
+        this.formDialog.data.sweep_wallet = null
+      }
+    },
     'formDialog.data.currency': function(newVal) {
       if (newVal) {
         this.updateFiatRate(newVal)

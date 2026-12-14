@@ -124,7 +124,7 @@ async def main():
         await install(candidate)
         require(
             (await get_db_version("allowance")).version
-            == (5 if mode == "retry_after_failure" else 4 if cached else 9),
+            == (5 if mode == "retry_after_failure" else 4 if cached else 10),
             "Unexpected migration version before restart",
         )
         require(
@@ -142,7 +142,7 @@ async def main():
     from lnbits.extensions.allowance import crud
 
     version = await get_db_version("allowance")
-    require(version.version == 9, "Expected migrations through m009")
+    require(version.version == 10, "Expected migrations through m010")
     require(
         await crud.get_payment_logs("synthetic-missing") == [],
         "Missing diagnostic log table",
@@ -178,9 +178,14 @@ async def main():
             updated.pending_payment_hash == "synthetic-pending-hash",
             "Pending claim lost",
         )
+        require(
+            (updated.kind, updated.sweep_wallet, updated.sweep_protect_minutes)
+            == ("payment", None, 0),
+            "Upgraded allowance is not an ordinary payment",
+        )
     await install(candidate)
     require(
-        (await get_db_version("allowance")).version == 9,
+        (await get_db_version("allowance")).version == 10,
         "Reinstallation changed migration version",
     )
     print(f"PASS: native {mode} installation and reinstallation")

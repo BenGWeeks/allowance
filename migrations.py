@@ -221,3 +221,16 @@ async def m009_occurrence_retries(db):
             f"ALTER TABLE {db.references_schema}payment_history "
             "ADD COLUMN retry_snapshot TEXT"
         )
+
+
+async def m010_sweep(db):
+    """Schedules that sweep a wallet's old balance into a wallet of the same user."""
+    async with _migration_transaction(db) as atomic:
+        for definition in (
+            "kind TEXT NOT NULL DEFAULT 'payment'",
+            "sweep_wallet TEXT",
+            "sweep_protect_minutes INTEGER NOT NULL DEFAULT 0",
+        ):
+            await atomic.execute(
+                f"ALTER TABLE {db.references_schema}maintable ADD COLUMN {definition}"
+            )

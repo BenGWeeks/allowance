@@ -27,6 +27,55 @@ Install the latest stable Allowance release, activate it on the server and enabl
 - Per-occurrence payment history and bounded diagnostic logs.
 - Bounded retries, pending-payment reconciliation and explicit payment of eligible failed or skipped occurrences.
 - Wallet ownership checks and a public HTTPS policy for recipient endpoints.
+- Sweeps: on a schedule, move what is left in a wallet into another wallet of the same account (see [Sweep remaining balance](#sweep-remaining-balance)).
+
+### Sweep remaining balance
+
+A sweep is a schedule of type **Sweep remaining balance**. At each scheduled time it
+moves the sats left in one wallet ("Wallet to sweep from") into another wallet of the
+**same LNbits account** ("Sweep into"). For example, an unspent weekly allowance can
+return to the wallet that funds it, just before the next top-up.
+
+- **Same account only.** The destination must be another plain (not shared) wallet
+  owned by the same user as the source. This is checked when the sweep is created or
+  edited, and again at every run. A sweep cannot pay a Lightning address or a wallet
+  of anyone else. Creating a sweep needs the source wallet's admin key, as for any
+  allowance.
+- **No network, no fee.** The extension creates an internal invoice on the destination
+  and pays it from the source. No HTTP request or Lightning routing is involved, so
+  the amount is exact. If the server charges a service fee on internal payments, the
+  amount is reduced so that amount plus fee fits.
+- **Only old sats move.** Sats received at or after the scheduled time are never
+  swept, even when the sweep runs late (after downtime, or as an automatic retry). So a
+  sweep at 08:55 cannot take a top-up that arrives at 09:00, whichever runs first.
+  "Leave sats received in the last N minutes" widens this: anything received in the N
+  minutes before the scheduled time stays too. Use it as a safety margin when the
+  sweep and the top-up are on different schedules or time zones.
+- **Capped.** "Sweep at most (sats)" is the most one sweep may move. Anything above
+  it stays in the wallet and the occurrence log says so (`sweep_capped`).
+- **Nothing to sweep.** When nothing old is left (or less than 1 sat), the occurrence
+  is recorded as **Nothing to sweep**. No invoice or payment is made and nothing is
+  retried.
+- **Retries.** A sweep that was not sent (for example the person spent sats between
+  the balance check and the payment, or the destination was deleted) is retried like
+  any unsent payment, with a fresh balance and a fresh invoice. An internal payment is
+  recorded in one step, so "no outgoing payment on the source wallet" reliably means
+  "not sent".
+- **History.** Each sweep is one outgoing payment on the source and one incoming
+  payment on the destination, tagged `allowance`, with the allowance's message as
+  the memo. The extension's history shows the result per occurrence.
+
+The type cannot change after creation. Choose the schedule's **time zone** explicitly
+in the dialog: a sweep that must run before another schedule's payment should use the
+same zone, or the two can drift apart by an hour when summer time starts.
+
+**Downgrading.** Before 1.3.0 a sweep row reads as a payment to an empty Lightning
+address: its attempts fail at the address lookup and nothing is paid. Pause or delete
+sweeps before downgrading.
+
+**Zaplie users.** Zaplie's allowance sync groups rows by the name prefix `zaplie:`.
+Never give a sweep a name starting with `zaplie:`; use, for example,
+`sweep:<first 12 hex of the oid>`.
 
 ### Development and testing
 
@@ -50,7 +99,8 @@ Use the [testing guide](docs/testing.adoc) for offline regressions, PostgreSQL, 
 
 ### Recurrence timing
 
-New schedules retain the browser's IANA timezone. Daily, weekly, monthly and yearly
+New schedules use the IANA time zone chosen in the dialog (the browser's zone by
+default) and keep it; it cannot be changed later. Daily, weekly, monthly and yearly
 payments follow that local calendar; hourly and minutely intervals use elapsed time.
 Monthly dates clamp in shorter months (January 31 → February 28/29 → March 31).
 At a spring DST gap the payment moves forward by the gap; an autumn repeated time

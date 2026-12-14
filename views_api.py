@@ -29,9 +29,21 @@ from .models import (
     PaymentRetryCancelRequest,
     PaymentRetryRequest,
 )
+from .sweep import (
+    SWEEP_DESTINATION_ERROR,
+    SweepDestinationError,
+    validate_sweep_wallets,
+)
 from .tasks import lightning_address_url
 
 allowance_api_router = APIRouter()
+
+
+async def check_sweep_destination(source_id: str | None, destination_id) -> None:
+    try:
+        await validate_sweep_wallets(source_id, destination_id)
+    except SweepDestinationError:
+        raise HTTPException(422, SWEEP_DESTINATION_ERROR) from None
 
 
 def get_wallet_id(wallet: Wallet | WalletTypeInfo) -> str:
@@ -170,7 +182,8 @@ def validate_schedule_input(
     ):
         raise HTTPException(422, "Unsupported currency")
     try:
-        if "lightning_address" in changed:
+        # A sweep pays a wallet of the same account, never a Lightning address.
+        if "lightning_address" in changed and data.get("kind") != "sweep":
             lightning_address_url(data["lightning_address"])
     except (ValueError, TypeError, InvalidURL):
         raise HTTPException(422, "Invalid Lightning address or LNURL") from None
@@ -194,6 +207,30 @@ def validate_schedule_input(
         raise HTTPException(422, "Satoshi amounts must be whole numbers")
 
 
+LOCKED_FIELDS = (
+    "id",
+    "wallet",
+    "start_datetime",
+    "frequency_type",
+    "timezone_name",
+    "kind",
+)
+
+
+def check_locked_fields(allowance, changes: dict) -> None:
+    """Refuse changes to fields fixed at creation, or that the kind does not use."""
+    for field in LOCKED_FIELDS:
+        if field in changes and changes[field] != getattr(allowance, field):
+            raise HTTPException(422, f"Cannot change {field} of an existing allowance")
+    if allowance.kind == "sweep":
+        if changes.get("lightning_address", "") != "":
+            raise HTTPException(422, "A sweep has no Lightning address")
+        if changes.get("currency", "sats") not in ("sats", "satoshis"):
+            raise HTTPException(422, "A sweep amount is in sats")
+    elif "sweep_wallet" in changes or changes.get("sweep_protect_minutes", 0):
+        raise HTTPException(422, "Only a sweep has a destination wallet")
+
+
 @allowance_api_router.put("/api/v1/allowance/{allowance_id}")
 async def api_allowance_update(
     allowance_id: str,
@@ -208,9 +245,7 @@ async def api_allowance_update(
         if not user or not user.super_user:
             raise HTTPException(403, "Not authorized to update this allowance")
     changes = data.model_dump(exclude_unset=True)
-    for field in ("id", "wallet", "start_datetime", "frequency_type", "timezone_name"):
-        if field in changes and changes[field] != getattr(allowance, field):
-            raise HTTPException(422, f"Cannot change {field} of an existing allowance")
+    check_locked_fields(allowance, changes)
     merged = {**allowance.model_dump(), **changes}
     if merged.get("memo") is None:
         merged["memo"] = ""
@@ -221,11 +256,16 @@ async def api_allowance_update(
     }
     if not allowance.active and merged["active"]:
         payment_changes.update({"amount", "currency", "lightning_address"})
+        payment_changes.add("sweep_wallet")
     validate_schedule_input(
         merged,
         activating=not allowance.active or changes.get("active") is True,
         changed=payment_changes,
     )
+    if allowance.kind == "sweep" and "sweep_wallet" in payment_changes:
+        # Checked against the source wallet's owner, so a super user editing
+        # someone else's sweep cannot point it at a foreign wallet either.
+        await check_sweep_destination(allowance.wallet, merged["sweep_wallet"])
     try:
         updated = await update_allowance(CreateAllowanceData(**merged))
         return updated.model_dump()
@@ -247,6 +287,9 @@ async def api_allowance_create(
             422, "start_datetime must be at least 1 minute in the future"
         )
     values = data.model_dump(exclude={"id", "revision", "wallet"})
+    if data.kind == "sweep":
+        await check_sweep_destination(wallet_id, data.sweep_wallet)
+        values["lightning_address"] = ""
     validate_schedule_input(values)
     try:
         allowance = await create_allowance(
@@ -403,7 +446,19 @@ async def api_allowance_reconcile(
         raise HTTPException(403, "Not authorized to reconcile this allowance")
     if not allowance.pending_payment_hash:
         return {"pending": False, "message": "No unresolved payment"}
-    result = await reconcile_payment(allowance, refresh=True)
+    if allowance.kind == "sweep":
+        from .sweep import resolve_sweep_claim
+
+        result = await resolve_sweep_claim(allowance, refresh=True)
+        released = await get_allowance(allowance_id)
+        if result is None and released and not released.pending_payment_hash:
+            return {
+                "pending": False,
+                "message": "No sweep was sent for this occurrence. It will be "
+                "attempted again with the current balance.",
+            }
+    else:
+        result = await reconcile_payment(allowance, refresh=True)
     if result is None:
         return {
             "pending": True,

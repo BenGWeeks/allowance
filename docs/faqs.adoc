@@ -16,6 +16,14 @@ In Payment history, open Details. Eligible failed entries offer Retry this payme
 
 Payments sent separately from a wallet appear in wallet history, but are not automatically linked to an allowance. Check wallet history before requesting an occurrence payment you may already have sent.
 
+== Sweep remaining balance
+
+A schedule of type Sweep remaining balance moves what is left in one wallet into another wallet of the same LNbits account, by an internal invoice: no Lightning address, no network request, no routing fee. The destination must be a plain wallet of the same user as the source; this is checked at creation, on edit and at every sweep.
+
+Only sats that were in the source wallet before the scheduled time are moved. Sats received at or after it stay, even when the sweep runs late or is retried, so a top-up at 09:00 is never taken by an 08:55 sweep. "Leave sats received in the last N minutes" also keeps sats that arrived shortly before the scheduled time. "Sweep at most" caps each sweep; the rest stays and the log records `sweep_capped`.
+
+An occurrence with nothing old to move (or under 1 sat) is recorded as Nothing to sweep: no invoice, no payment, no retry. A sweep that was not sent, for example because the person spent sats between the balance check and the payment, is retried with a fresh balance. Never name a sweep with the prefix `zaplie:`; Zaplie's sync uses that prefix for its own top-up rows.
+
 == Networking
 
 Recipients normally require public HTTPS endpoints on port 443. With split DNS, a hostname may resolve to a private IP inside LNbits. The operator can configure exact trusted hostname/private IPv4 pairs through `ALLOWANCE_TRUSTED_LNURL_DESTINATIONS`; see link:../README.md#lnurl-network-policy[network policy]. Container recreation is required to change its environment. HTTPS validation and independent callback checks remain in place.
