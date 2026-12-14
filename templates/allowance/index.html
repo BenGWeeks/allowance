@@ -544,7 +544,7 @@
               label="Start date & time *"
               :rules="[val => !!val || 'Start date & time is required']"
               :disable="!!formDialog.data.id"
-              :hint="formDialog.data.id ? 'Start date cannot be changed after creation' : 'When the first payment should be sent (must be at least 1 minute in the future)'"
+              :hint="formDialog.data.id ? 'Start date cannot be changed after creation' : 'When the first payment should be sent, in the time zone above (at least 1 minute from now)'"
               readonly
               data-cy="start-datetime-input"
             >

@@ -39,7 +39,7 @@ test('daily and one-off options, timezone and legacy memo editing', async ({page
   }, {wallet, record});
   const dialog = page.getByRole('dialog');
   await page.getByRole('button', {name: /New Allowance/i}).click();
-  await expect(dialog.getByText('Schedule timezone: Europe/London', {exact: true})).toBeVisible();
+  await expect(dialog.locator('.q-select').filter({hasText: 'Time zone *'})).toContainText('Europe/London');
   await dialog.getByLabel('Frequency *', {exact: true}).click();
   await expect(page.getByRole('option', {name: 'Daily', exact: true})).toBeVisible();
   await expect(page.getByRole('option', {name: 'Once', exact: true})).toBeVisible();

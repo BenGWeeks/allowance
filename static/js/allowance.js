@@ -181,7 +181,8 @@ window.app = Vue.createApp({
       if (this.isUpcoming(row)) return 'Next payment'
       if (this.endsBefore(row)) return 'Not sent · allowance ends first'
       if (row.current) return this.paymentState(this.historyDialog.allowance)
-      return {succeeded: 'Paid', failed: 'Failed — automatic retries ended', skipped: 'Skipped', empty: 'Nothing to sweep'}[row.outcome] || row.outcome
+      const paid = this.historyDialog.allowance?.kind === 'sweep' ? 'Swept' : 'Paid'
+      return {succeeded: paid, failed: 'Failed — automatic retries ended', skipped: 'Skipped', empty: 'Nothing to sweep'}[row.outcome] || row.outcome
     },
     allTimezones() {
       let zones = []
@@ -313,10 +314,11 @@ window.app = Vue.createApp({
       this.formDialog.data = {}
     },
     openCreateDialog() {
-      // For Quasar QDate/QTime, we need "YYYY-MM-DD HH:mm" format in LOCAL time
+      // QDate/QTime hold "YYYY-MM-DD HH:mm" wall-clock text in the schedule's time zone
       // Default to 5 minutes in the future to ensure first payment is made
       const fiveMinutesFromNow = new Date(Date.now() + 5 * 60 * 1000)
-      const defaultStart = this.toQuasarDatetimeString(fiveMinutesFromNow)
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+      const defaultStart = this.dateToWall(fiveMinutesFromNow, zone)
       this.formDialog.data = {
         kind: 'payment',
         memo: '',
@@ -325,7 +327,7 @@ window.app = Vue.createApp({
         sweep_protect_minutes: 0,
         currency: 'sats',
         frequency_type: 'weekly',
-        timezone_name: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        timezone_name: zone,
         active: true,
         start_datetime: defaultStart
       }
@@ -362,7 +364,7 @@ window.app = Vue.createApp({
       if (!this.formDialog.data.start_datetime) errors.push('Start date & time is required')
 
       if (!this.formDialog.data.id && this.formDialog.data.start_datetime) {
-        const startDate = new Date(this.formDialog.data.start_datetime.replace(' ', 'T'))
+        const startDate = this.wallToDate(this.formDialog.data.start_datetime)
         const now = new Date()
         const oneMinuteFromNow = new Date(now.getTime() + 60 * 1000)
         if (startDate < oneMinuteFromNow) {
@@ -371,15 +373,15 @@ window.app = Vue.createApp({
       }
 
       if (this.formDialog.data.end_datetime && this.formDialog.data.start_datetime) {
-        const startDate = new Date(this.formDialog.data.start_datetime.replace(' ', 'T'))
-        const endDate = new Date(this.formDialog.data.end_datetime.replace(' ', 'T'))
+        const startDate = this.wallToDate(this.formDialog.data.start_datetime)
+        const endDate = this.wallToDate(this.formDialog.data.end_datetime)
         if (endDate <= startDate) {
           errors.push('End date must be after start date')
         }
       }
 
       if (this.formDialog.data.active && this.formDialog.data.end_datetime) {
-        const endDate = new Date(this.formDialog.data.end_datetime.replace(' ', 'T'))
+        const endDate = this.wallToDate(this.formDialog.data.end_datetime)
         const now = new Date()
         if (endDate < now) {
           errors.push('Cannot activate allowance: end date is in the past')
@@ -426,7 +428,7 @@ window.app = Vue.createApp({
         amount: amount,  // Store the original amount (0.02 for GBP, 10 for sats)
         currency: data.currency || 'sats',
         active: Boolean(data.active),  // Ensure boolean type
-        end_datetime: data.end_datetime ? new Date(data.end_datetime.replace(' ', 'T')).toISOString() : null
+        end_datetime: data.end_datetime ? this.wallToDate(data.end_datetime).toISOString() : null
       }
       if (data.kind === 'sweep') {
         // A sweep pays another wallet of this account: no Lightning address, sats only.
@@ -443,7 +445,7 @@ window.app = Vue.createApp({
         backendData.kind = data.kind || 'payment'
         backendData.frequency_type = data.frequency_type
         backendData.timezone_name = data.timezone_name
-        backendData.start_datetime = data.start_datetime ? new Date(data.start_datetime.replace(' ', 'T')).toISOString() : new Date().toISOString()
+        backendData.start_datetime = data.start_datetime ? this.wallToDate(data.start_datetime).toISOString() : new Date().toISOString()
       }
 
       if (backendData.id) {
@@ -544,20 +546,20 @@ window.app = Vue.createApp({
         end_datetime: clonedData.end_datetime
       }
 
-      // Convert datetime fields from UTC (API) to local time (for Quasar)
-      // Quasar QDate/QTime needs "YYYY-MM-DD HH:mm" format in local time
+      // Convert datetime fields from UTC (API) to wall-clock text in the
+      // schedule's time zone, as QDate/QTime show them ("YYYY-MM-DD HH:mm")
       if (this.formDialog.data.start_datetime) {
         if (typeof this.formDialog.data.start_datetime === 'string') {
-          const utcDate = new Date(this.formDialog.data.start_datetime.replace(' ', 'T'))
-          this.formDialog.data.start_datetime = this.toQuasarDatetimeString(utcDate)
+          const utcDate = new Date(this.formDialog.data.start_datetime)
+          this.formDialog.data.start_datetime = this.dateToWall(utcDate)
 
         }
       }
 
       if (this.formDialog.data.end_datetime) {
         if (typeof this.formDialog.data.end_datetime === 'string') {
-          const utcDate = new Date(this.formDialog.data.end_datetime.replace(' ', 'T'))
-          this.formDialog.data.end_datetime = this.toQuasarDatetimeString(utcDate)
+          const utcDate = new Date(this.formDialog.data.end_datetime)
+          this.formDialog.data.end_datetime = this.dateToWall(utcDate)
 
         }
       }
@@ -692,6 +694,33 @@ window.app = Vue.createApp({
       const localDate = new Date(date.getTime() - offset)
       return localDate.toISOString().slice(0, 16) // "YYYY-MM-DDTHH:mm"
     },
+    zoneOffsetMs(epochMs, zone) {
+      // How far the zone's wall clock is ahead of UTC at this instant.
+      const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+        timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+        day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
+      }).formatToParts(new Date(epochMs)).map(part => [part.type, part.value]))
+      const wall = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second)
+      return wall - Math.floor(epochMs / 1000) * 1000
+    },
+    wallToDate(wall, zone = this.formDialog.data.timezone_name || 'UTC') {
+      // "YYYY-MM-DD HH:mm" as a wall-clock time in the schedule's time zone.
+      const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(wall || '')
+      if (!match) return new Date(NaN)
+      const asUtc = Date.UTC(+match[1], +match[2] - 1, +match[3], +match[4], +match[5])
+      const day = 12 * 3600 * 1000
+      const before = asUtc - this.zoneOffsetMs(asUtc - day, zone)
+      const after = asUtc - this.zoneOffsetMs(asUtc + day, zone)
+      const target = match[0].replace('T', ' ')
+      // A repeated autumn time is its first occurrence and a skipped spring time
+      // moves forward by the gap, as the server schedules them.
+      const valid = [before, after].filter(epoch => this.dateToWall(new Date(epoch), zone) === target)
+      return new Date(valid.length ? Math.min(...valid) : before)
+    },
+    dateToWall(date, zone = this.formDialog.data.timezone_name || 'UTC') {
+      const shifted = new Date(date.getTime() + this.zoneOffsetMs(date.getTime(), zone))
+      return shifted.toISOString().slice(0, 16).replace('T', ' ')
+    },
     toQuasarDatetimeString(date) {
       const offset = date.getTimezoneOffset() * 60000 // offset in milliseconds
       const localDate = new Date(date.getTime() - offset)
@@ -809,17 +838,17 @@ window.app = Vue.createApp({
       if (!this.formDialog.data.end_datetime || this.formDialog.data.end_datetime === '') {
         return false
       }
-      const endDate = new Date(this.formDialog.data.end_datetime.replace(' ', 'T'))
+      const endDate = this.wallToDate(this.formDialog.data.end_datetime)
       const now = new Date()
       return endDate < now
     },
     formattedStartDatetime() {
       if (!this.formDialog.data.start_datetime || this.formDialog.data.start_datetime === '') return ''
-      return this.formatDatetimeForDisplay(this.formDialog.data.start_datetime)
+      return this.formDialog.data.start_datetime
     },
     formattedEndDatetime() {
       if (!this.formDialog.data.end_datetime || this.formDialog.data.end_datetime === '') return ''
-      return this.formatDatetimeForDisplay(this.formDialog.data.end_datetime)
+      return this.formDialog.data.end_datetime
     }
   },
   watch: {
@@ -835,7 +864,7 @@ window.app = Vue.createApp({
     },
     'formDialog.data.end_datetime': function(newVal) {
       if (newVal && newVal.trim() !== '') {
-        const endDate = new Date(newVal.replace(' ', 'T'))
+        const endDate = this.wallToDate(newVal)
         const now = new Date()
         if (endDate < now) {
 
