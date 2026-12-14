@@ -18,6 +18,7 @@ from .crud import (
     claim_payment,
     get_allowance,
     record_payment_log,
+    release_unsent_claim,
     update_allowance_error,
     update_allowance_success,
 )
@@ -30,12 +31,14 @@ SWEEP_INVOICE_EXPIRY = 600
 # An invoice can be created before the scheduled time and settled after it, so
 # incoming payments are read from well before the protect window.
 INCOMING_LOOKBACK = timedelta(hours=24)
-INCOMING_PAGE = 500
-INCOMING_MAX_PAGES = 20
+# LNbits' own page maximum. One query, no offset paging: pages over a sort with
+# ties can skip rows, and a skipped receipt would be swept.
+INCOMING_LIMIT = 1000
 # A claim with no outgoing payment is only treated as unsent once it is older
 # than one scheduler poll, so an attempt still paying in another LNbits process
-# keeps its claim.
+# keeps its claim. Attempts in this process are tracked exactly in _in_flight.
 STALE_CLAIM = timedelta(seconds=60)
+_in_flight: dict[str, int] = {}
 
 SweepResult = bool | Literal["empty"] | None
 
@@ -107,22 +110,21 @@ def sweepable_sats(
 
 
 async def recent_incoming(wallet_id: str, since: datetime) -> list:
-    """Successful incoming payments since a time, read past LNbits' page size."""
-    payments: list = []
-    for page in range(INCOMING_MAX_PAGES):
-        batch = await get_payments(
-            wallet_id=wallet_id,
-            incoming=True,
-            complete=True,
-            since=int(since.timestamp()),
-            limit=INCOMING_PAGE,
-            offset=page * INCOMING_PAGE,
-        )
-        payments.extend(batch)
-        if len(batch) < INCOMING_PAGE:
-            return payments
-    # Undercounting recent receipts could sweep new sats: refuse instead.
-    raise ValueError("Too many recent incoming payments to sweep safely")
+    """Successful incoming payments since a time, in one query.
+
+    LNbits returns 10 payments unless a limit is given. A full page may hide
+    receipts, and undercounting them could sweep new sats: refuse instead.
+    """
+    payments = await get_payments(
+        wallet_id=wallet_id,
+        incoming=True,
+        complete=True,
+        since=int(since.timestamp()),
+        limit=INCOMING_LIMIT,
+    )
+    if len(payments) >= INCOMING_LIMIT:
+        raise ValueError("Too many recent incoming payments to sweep safely")
+    return payments
 
 
 def sweep_extra(allowance: Allowance) -> dict:
@@ -159,6 +161,9 @@ async def resolve_sweep_claim(
     payment_hash = allowance.pending_payment_hash
     if not payment_hash:
         return None
+    if not attempt_finished and _in_flight.get(allowance.id):
+        # This process is still paying it; however long that takes, never pay twice.
+        return None
     try:
         outgoing = await get_standalone_payment(
             payment_hash, wallet_id=allowance.wallet
@@ -173,7 +178,12 @@ async def resolve_sweep_claim(
         logger.warning("Could not inspect allowance sweep status")
         return None
     if outgoing is None:
-        return await retry_unsent_payment(allowance)
+        result = await retry_unsent_payment(allowance)
+        if result is False and await release_unsent_claim(allowance):
+            # Out of retry time and nothing was sent: record the failure without
+            # the unpaid invoice's hash, so it can still be retried by hand.
+            allowance.pending_payment_hash = None
+        return result
     if owns_payment(allowance, outgoing):
         return await reconcile_payment(allowance, refresh=refresh)
     await update_allowance_error(
@@ -191,13 +201,24 @@ async def execute_sweep(allowance: Allowance) -> SweepResult:
     Return True when swept, "empty" when there was nothing to sweep, False for a
     terminal failure and None while pending or retrying.
     """
-    from .tasks import due_attempt, owns_payment, retry_unsent_payment
+    from .tasks import due_attempt
 
     ready, result = await due_attempt(
         allowance, get_allowance, pending=resolve_sweep_claim
     )
     if not ready:
         return result
+    _in_flight[allowance.id] = _in_flight.get(allowance.id, 0) + 1
+    try:
+        return await _attempt_sweep(allowance)
+    finally:
+        _in_flight[allowance.id] -= 1
+        if not _in_flight[allowance.id]:
+            del _in_flight[allowance.id]
+
+
+async def _attempt_sweep(allowance: Allowance) -> SweepResult:
+    from .tasks import owns_payment, retry_unsent_payment
 
     stage = "sweep_destination"
     try:
@@ -246,7 +267,7 @@ async def execute_sweep(allowance: Allowance) -> SweepResult:
             raise ValueError("Invoice belongs to a different payment attempt")
         if not payment.success:
             # Internal payments settle at once; anything else is checked later.
-            return await resolve_sweep_claim(allowance)
+            return await resolve_sweep_claim(allowance, attempt_finished=True)
         await update_allowance_success(
             allowance, int(datetime.now(timezone.utc).timestamp())
         )

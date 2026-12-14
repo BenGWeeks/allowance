@@ -1572,3 +1572,45 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         async with self.database.connect() as connection:
             await migrations.m010_sweep(connection)
         self.assertTrue(set(columns) <= await self.maintable_columns())
+
+    async def test_released_unsent_sweep_can_still_be_retried_by_hand(self):
+        start = datetime(2020, 1, 6, 8, 55, tzinfo=timezone.utc)
+        row = await crud.create_allowance(
+            CreateAllowanceData(
+                name="sweep:0123456789ab",
+                wallet="allowance-wallet",
+                kind="sweep",
+                sweep_wallet="fund-wallet",
+                lightning_address="",
+                amount=100000,
+                start_datetime=start,
+                next_payment_date=start,
+                frequency_type="weekly",
+                memo="",
+            )
+        )
+        row = await crud.get_allowance(row.id)
+        self.assertTrue(await crud.claim_payment(row, "never-paid-hash"))
+        claimed = await crud.get_allowance(row.id)
+        stale = claimed.model_copy(update={"pending_payment_hash": "other-hash"})
+        self.assertFalse(await crud.release_unsent_claim(stale))
+        self.assertTrue(await crud.release_unsent_claim(claimed))
+        released = await crud.get_allowance(row.id)
+        self.assertIsNone(released.pending_payment_hash)
+        self.assertEqual(released.revision, claimed.revision)
+        claimed.pending_payment_hash = None
+        await crud.finish_payment_attempt(
+            claimed, datetime(2090, 1, 1, tzinfo=timezone.utc), False
+        )
+        [history] = await crud.get_payment_history(row.id)
+        self.assertEqual(history["outcome"], "failed")
+        self.assertIsNone(history["payment_hash"])
+        from lnbits.extensions.allowance.payment_retry import retry_block_reason
+
+        self.assertIsNone(
+            retry_block_reason(
+                await crud.get_allowance(row.id),
+                {**history, "current": False},
+                datetime.now(timezone.utc),
+            )
+        )

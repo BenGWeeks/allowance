@@ -93,3 +93,78 @@ test('creates a sweep in a chosen time zone and reads it back', async ({page}, t
   expect(edited).not.toHaveProperty('lightning_address');
   expect(edited).not.toHaveProperty('kind');
 });
+
+test('summer time start and the details of an empty sweep', async ({page}, testInfo) => {
+  await login(page);
+  const source = {id: 'synthetic-allowance-wallet', name: 'Allowance A', adminkey: 'synthetic-key-a', inkey: 'synthetic-key-a'};
+  const fund = {id: 'synthetic-fund-wallet', name: 'Fund', adminkey: 'synthetic-key-f', inkey: 'synthetic-key-f'};
+  const rows = [];
+  let created;
+  const scheduled = Math.floor(Date.UTC(2026, 11, 7, 8, 55) / 1000);
+  const occurrences = [{
+    id: 'synthetic-sweep:' + scheduled, scheduled_at: scheduled, completed_at: scheduled + 2,
+    outcome: 'empty', payment_hash: null, details_changed: true, can_retry: false,
+    retry_block_reason: 'Only failed or skipped occurrences can be paid.',
+    details: {amount: 100000, currency: 'sats', lightning_address: '', memo: '', kind: 'sweep',
+      sweep_wallet: fund.id, sweep_protect_minutes: 0},
+    events: [{id: 'event', scheduled_at: scheduled, recorded_at: scheduled + 2, stage: 'completion', code: 'empty', message: 'Nothing to sweep.'}]
+  }];
+  await page.route('**/allowance/api/v1/**', async route => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    let body;
+    let status = 200;
+    if (request.method() === 'POST' && pathname.endsWith('/allowance')) {
+      created = request.postDataJSON();
+      body = {
+        ...created, id: 'synthetic-sweep', wallet: source.id, revision: 0, lightning_address: '',
+        next_payment_date: created.start_datetime, end_datetime: null, pending_payment_hash: null
+      };
+      rows.push(body);
+      status = 201;
+    } else if (request.method() !== 'GET') return route.abort();
+    else if (pathname.endsWith('/health')) body = {scheduler_ok: true, overdue: 0, pending: 0};
+    else if (pathname.endsWith('/occurrences')) body = occurrences;
+    else if (pathname.endsWith('/allowance/synthetic-sweep')) body = rows[0];
+    else if (pathname.endsWith('/allowance')) body = rows;
+    else return route.continue();
+    return route.fulfill({status, contentType: 'application/json', body: JSON.stringify(body)});
+  });
+  await page.goto(getConfig().baseUrl + '/allowance/');
+  await page.waitForLoadState('networkidle');
+  const notice = page.getByRole('button', {name: /I understand/i});
+  if (await notice.isVisible()) await notice.click();
+  const setForm = values => page.evaluate(({source, fund, values}) => {
+    const root = document.querySelector('[data-cy="allowance-extension"]');
+    const vm = [window.app, window.app?._instance?.proxy, window.app?._container?._vnode?.component?.proxy, root.__vueParentComponent?.proxy].find(value => typeof value?.getAllowances === 'function');
+    vm.g.user.wallets = [source, fund];
+    Object.assign(vm.formDialog.data, values || {});
+  }, {source, fund, values});
+  await setForm();
+  const dialog = page.getByRole('dialog');
+  await page.getByRole('button', {name: /New Allowance/i}).click();
+  // 08:55 London on a July Monday is 07:55 UTC (British Summer Time).
+  await setForm({
+    kind: 'sweep', name: 'sweep:summer', sweep_wallet: fund.id, amount: 100000,
+    timezone_name: 'Europe/London', start_datetime: '2090-07-03 08:55'
+  });
+  // Both date fields say which zone they are read in.
+  await expect(dialog.getByText(/in the time zone above/)).toHaveCount(2);
+  const saved = page.waitForResponse(response => response.request().method() === 'POST');
+  await dialog.getByRole('button', {name: 'Create Allowance', exact: true}).click();
+  expect((await saved).status()).toBe(201);
+  expect(created.start_datetime).toBe('2090-07-03T07:55:00.000Z');
+  const row = page.getByRole('row').filter({hasText: 'sweep:summer'});
+  await row.getByRole('button', {name: 'Edit allowance', exact: true}).click();
+  await expect(dialog.getByLabel('Start date & time *', {exact: true})).toHaveValue('2090-07-03 08:55');
+  await dialog.getByRole('button', {name: 'Cancel', exact: true}).click();
+
+  await row.getByRole('button', {name: 'Payment history', exact: true}).click();
+  await expect(dialog.getByText('Nothing to sweep', {exact: true}).first()).toBeVisible();
+  await dialog.getByRole('button', {name: /^Details for/}).first().click();
+  await expect(dialog.getByText('up to 100000 sats', {exact: true})).toBeVisible();
+  await expect(dialog.getByText('to wallet Fund', {exact: true})).toBeVisible();
+  await expect(dialog.locator('[data-cy="details-changed"]')).toHaveCount(0);
+  await expect(dialog.getByRole('button', {name: /Retry this payment/i})).toHaveCount(0);
+  await dialog.locator('.q-card').first().screenshot({animations: 'disabled', path: testInfo.outputPath('nothing-to-sweep-details.png')});
+});

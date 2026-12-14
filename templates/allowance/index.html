@@ -66,12 +66,12 @@
             <div class="col-12 col-sm-6" style="overflow-wrap: anywhere">
               <template v-if="selectedHistoryPayment.details">
                 <div class="text-caption text-grey">Amount</div>
-                <div><span v-text="selectedHistoryPayment.details.amount"></span> <span v-text="selectedHistoryPayment.details.currency || 'sats'"></span></div>
+                <div><span v-if="selectedHistoryPayment.details.kind === 'sweep'">up to </span><span v-text="selectedHistoryPayment.details.amount"></span> <span v-text="selectedHistoryPayment.details.currency || 'sats'"></span></div>
                 <div class="text-caption text-grey q-mt-sm">Recipient</div>
                 <div v-text="recipientLabel(selectedHistoryPayment.details)"></div>
                 <div class="text-caption text-grey q-mt-sm">Message</div>
                 <div v-text="selectedHistoryPayment.details.memo || 'None'"></div>
-                <div v-if="selectedHistoryPayment.details_changed" class="text-caption q-mt-sm" data-cy="details-changed">The allowance has been edited since. Paying this now sends <span v-text="describeDetails(currentDetails())"></span>.</div>
+                <div v-if="selectedHistoryPayment.details_changed && !['empty', 'succeeded'].includes(selectedHistoryPayment.outcome)" class="text-caption q-mt-sm" data-cy="details-changed">The allowance has been edited since. Paying this now sends <span v-text="describeDetails(currentDetails())"></span>.</div>
               </template>
               <div v-else class="text-caption">Original payment details were not recorded.</div>
             </div>
@@ -94,7 +94,7 @@
         <q-separator></q-separator>
         <q-card-actions class="q-pa-lg" style="gap: 8px">
           <template v-if="selectedHistoryPayment && !isUpcoming(selectedHistoryPayment)">
-            <q-btn padding="xs md" unelevated color="primary" :label="occurrenceActionLabel(selectedHistoryPayment)" :disable="!selectedHistoryPayment.can_retry || retryRequestBusy || historyDialog.loading || historyDialog.error" :loading="retryRequestBusy" @click="confirmRetry(selectedHistoryPayment)"></q-btn>
+            <q-btn v-if="selectedHistoryPayment.outcome !== 'empty'" padding="xs md" unelevated color="primary" :label="occurrenceActionLabel(selectedHistoryPayment)" :disable="!selectedHistoryPayment.can_retry || retryRequestBusy || historyDialog.loading || historyDialog.error" :loading="retryRequestBusy" @click="confirmRetry(selectedHistoryPayment)"></q-btn>
             <q-btn padding="xs md" v-if="canCancelRetry(selectedHistoryPayment)" flat color="negative" label="Cancel retry" :disable="retryRequestBusy || historyDialog.loading || historyDialog.error" @click="confirmCancelRetry(selectedHistoryPayment)"></q-btn>
             <span>
               <q-btn padding="xs md" flat color="primary" label="Check payment status" :disable="!selectedHistoryPayment.current || !historyDialog.allowance?.pending_payment_hash || historyDialog.loading || retryRequestBusy" @click="reconcileAllowance(historyDialog.allowance)"></q-btn>
@@ -586,7 +586,7 @@
               dense
               v-model="formattedEndDatetime"
               label="End date & time (optional)"
-              hint="When to stop sending payments (leave blank for ongoing)"
+              hint="When to stop sending payments, in the time zone above (leave blank for ongoing)"
               readonly
               data-cy="end-datetime-input"
             >

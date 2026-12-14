@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from lnbits.core.models import Wallet
-from lnbits.extensions.allowance import sweep, tasks
+from lnbits.extensions.allowance import sweep, tasks, views_api
 from lnbits.extensions.allowance.models import Allowance
 
 T = datetime(2020, 1, 6, 8, 55, tzinfo=timezone.utc)
@@ -453,3 +453,106 @@ class SweepExecutionTests(unittest.IsolatedAsyncioTestCase):
             swept.assert_awaited_once()
             paid.assert_not_awaited()
             self.assertEqual(finish.await_args.args[2], "empty")
+
+    async def test_full_page_of_recent_receipts_refuses_the_sweep(self):
+        # One stable query; a full page could hide receipts, so nothing is swept.
+        receipt = incoming(1000, T + timedelta(minutes=1))
+        allowance = self.allowance()
+        with ExitStack() as stack:
+            mocks = self.prepare(
+                stack, allowance, balance_msat=5_000_000, payments=[receipt] * 1000
+            )
+            self.assertIsNone(await sweep.execute_sweep(allowance))
+            query = mocks["get_payments"].await_args.kwargs
+            self.assertEqual(query["limit"], 1000)
+            self.assertNotIn("offset", query)
+            mocks["get_payments"].assert_awaited_once()
+            mocks["create_invoice"].assert_not_called()
+            mocks["pay_invoice"].assert_not_awaited()
+            self.assertEqual(
+                mocks["update_allowance_error"].await_args.kwargs["stage"],
+                "sweep_balance",
+            )
+            mocks["defer_payment"].assert_awaited_once()
+
+    async def test_recent_receipts_under_the_limit_are_read_in_one_query(self):
+        receipts = [incoming(1000, T)] * 999
+        with patch.object(
+            sweep, "get_payments", AsyncMock(return_value=receipts)
+        ) as read:
+            self.assertEqual(
+                len(await sweep.recent_incoming("source", T - timedelta(days=1))), 999
+            )
+            read.assert_awaited_once()
+            self.assertEqual(read.await_args.kwargs["limit"], 1000)
+            self.assertNotIn("offset", read.await_args.kwargs)
+
+    async def test_stalled_payment_in_this_process_keeps_its_claim(self):
+        # pay_invoice stalls for longer than the 60 s rule. Neither the next poll
+        # nor the reconcile endpoint may release the claim and pay a second time.
+        allowance = self.allowance()
+        release = asyncio.Event()
+        started = asyncio.Event()
+        with ExitStack() as stack:
+            mocks = self.prepare(stack, allowance)
+            self.claimed_invoice(
+                mocks, datetime.now(timezone.utc) - timedelta(minutes=5)
+            )
+            paid = mocks["pay_invoice"].return_value
+
+            async def stall(**_):
+                started.set()
+                await release.wait()
+                return paid
+
+            mocks["pay_invoice"].side_effect = stall
+            first = asyncio.create_task(sweep.execute_sweep(allowance))
+            await asyncio.wait_for(started.wait(), 5)
+            claimed = self.allowance(pending_payment_hash="sweep-hash")
+            with patch.object(tasks, "finish_payment_attempt", AsyncMock()) as finish:
+                await tasks.process_allowance(claimed, T + timedelta(minutes=2))
+                finish.assert_not_awaited()
+            with patch.object(
+                views_api, "get_allowance", AsyncMock(return_value=claimed)
+            ), patch.object(
+                views_api, "finish_payment_attempt", AsyncMock(), create=True
+            ):
+                result = await views_api.api_allowance_reconcile(
+                    claimed.id, SimpleNamespace(id="source")
+                )
+            self.assertTrue(result["pending"])
+            mocks["defer_payment"].assert_not_awaited()
+            self.assertEqual(mocks["pay_invoice"].await_count, 1)
+            release.set()
+            self.assertIs(await first, True)
+            # Once the attempt has finished, the 60 s rule applies again.
+            self.assertNotIn(allowance.id, sweep._in_flight)
+
+    async def test_unsent_sweep_out_of_retry_time_releases_its_claim(self):
+        # No outgoing payment exists, so history must not keep the invoice hash:
+        # that would read "This payment was submitted" and block a manual retry.
+        allowance = self.allowance(
+            pending_payment_hash="sweep-hash",
+            retry_deadline=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+        with ExitStack() as stack:
+            mocks = self.prepare(stack, allowance)
+            self.claimed_invoice(
+                mocks, datetime.now(timezone.utc) - timedelta(minutes=5)
+            )
+            release = stack.enter_context(
+                patch.object(
+                    sweep, "release_unsent_claim", AsyncMock(return_value=True)
+                )
+            )
+            seen = {}
+
+            async def finish(row, next_date, outcome):
+                seen["hash"], seen["outcome"] = row.pending_payment_hash, outcome
+
+            with patch.object(tasks, "finish_payment_attempt", finish):
+                await tasks.process_allowance(allowance, T + timedelta(days=2))
+            release.assert_awaited_once()
+            self.assertEqual(release.await_args.args[0].id, allowance.id)
+            self.assertEqual(seen, {"hash": None, "outcome": False})
+            mocks["defer_payment"].assert_not_awaited()

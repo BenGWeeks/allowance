@@ -17,7 +17,7 @@ from lnbits.core.crud import create_account, create_wallet, delete_wallet, get_w
 from lnbits.core.crud.payments import get_payments
 from lnbits.core.db import db as core_db
 from lnbits.core.helpers import migrate_databases
-from lnbits.core.services import update_wallet_balance
+from lnbits.core.services import create_invoice, pay_invoice, update_wallet_balance
 from lnbits.db import POSTGRES, SQLITE
 from lnbits.extensions.allowance import crud, migrations, sweep, tasks
 from lnbits.extensions.allowance.models import CreateAllowanceData
@@ -267,3 +267,35 @@ class SweepIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await tasks.process_allowance(retry, datetime.now(timezone.utc))
         self.assertEqual(await self.balance(self.wallet_a), 0)
         self.assertEqual(await self.balance(self.fund), 2_000_000)
+
+    async def test_more_receipts_than_one_default_page_all_stay(self):
+        # LNbits returns 10 payments unless told otherwise; all 12 must count.
+        await self.credit(self.wallet_a, 3000)
+        due = await self.scheduled_time()
+        row = await self.sweep_row(due)
+        await wait_until(due + timedelta(seconds=1))
+        for _ in range(12):
+            await self.credit(self.wallet_a, 100)
+        await tasks.process_allowance(row, datetime.now(timezone.utc))
+        self.assertEqual(await self.balance(self.wallet_a), 1_200_000)
+        self.assertEqual(await self.balance(self.fund), 3_000_000)
+
+    async def test_invoice_created_before_and_paid_after_the_time_is_not_swept(self):
+        # The weekly top-up path: the Fund pays an invoice on the allowance wallet.
+        # The invoice exists before the sweep time but is settled after it.
+        await self.credit(self.wallet_a, 3000)
+        await self.credit(self.fund, 25000)
+        top_up = await create_invoice(
+            wallet_id=self.wallet_a.id,
+            amount=25000,
+            memo="Weekly top-up",
+            internal=True,
+        )
+        due = await self.scheduled_time()
+        row = await self.sweep_row(due)
+        await wait_until(due + timedelta(seconds=1))
+        paid = await pay_invoice(wallet_id=self.fund.id, payment_request=top_up.bolt11)
+        self.assertTrue(paid.success)
+        await tasks.process_allowance(row, datetime.now(timezone.utc))
+        self.assertEqual(await self.balance(self.wallet_a), 25_000_000)
+        self.assertEqual(await self.balance(self.fund), 3_000_000)

@@ -37,8 +37,9 @@ moves the sats left in one wallet ("Wallet to sweep from") into another wallet o
 return to the wallet that funds it, just before the next top-up.
 
 - **Same account only.** The destination must be another plain (not shared) wallet
-  owned by the same user as the source. This is checked when the sweep is created or
-  edited, and again at every run. A sweep cannot pay a Lightning address or a wallet
+  owned by the same user as the source. This is checked when the sweep is created,
+  when its destination changes or it is reactivated, and again at every run. A sweep
+  cannot pay a Lightning address or a wallet
   of anyone else. Creating a sweep needs the source wallet's admin key, as for any
   allowance.
 - **No network, no fee.** The extension creates an internal invoice on the destination
@@ -50,7 +51,9 @@ return to the wallet that funds it, just before the next top-up.
   sweep at 08:55 cannot take a top-up that arrives at 09:00, whichever runs first.
   "Leave sats received in the last N minutes" widens this: anything received in the N
   minutes before the scheduled time stays too. Use it as a safety margin when the
-  sweep and the top-up are on different schedules or time zones.
+  sweep and the top-up are on different schedules or time zones. If 1000 or more
+  payments were received in the window that is checked, the sweep is refused rather
+  than risk counting new sats as old.
 - **Capped.** "Sweep at most (sats)" is the most one sweep may move. Anything above
   it stays in the wallet and the occurrence log says so (`sweep_capped`).
 - **Nothing to sweep.** When nothing old is left (or less than 1 sat), the occurrence
@@ -73,9 +76,14 @@ same zone, or the two can drift apart by an hour when summer time starts.
 address: its attempts fail at the address lookup and nothing is paid. Pause or delete
 sweeps before downgrading.
 
-**Zaplie users.** Zaplie's allowance sync groups rows by the name prefix `zaplie:`.
-Never give a sweep a name starting with `zaplie:`; use, for example,
-`sweep:<first 12 hex of the oid>`.
+**Do not sweep a wallet that pays scheduled payments.** A sweep empties its source
+wallet; a payment allowance on the same wallet then fails for lack of funds, and one
+that was already claimed can be left as an unresolved payment to check by hand. Sweep
+the wallets that receive allowances, not the wallet that funds them.
+
+**Names.** If another tool manages its schedules by a name prefix, give sweep rows a
+different prefix (for example `sweep:<id>`) so that tool never treats a sweep as one
+of its own schedules.
 
 ### Development and testing
 

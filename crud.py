@@ -361,6 +361,23 @@ async def update_allowance_success(allowance: Allowance, success_time: int) -> b
     return result.rowcount == 1
 
 
+async def release_unsent_claim(allowance: Allowance) -> bool:
+    """Drop the claim of an attempt confirmed unsent, keeping the revision.
+
+    The occurrence is then finished without a payment hash, so its history does
+    not claim a payment was submitted.
+    """
+    if not allowance.pending_payment_hash:
+        return False
+    condition, values = payment_state_filter(allowance)
+    result = await db.execute(
+        f"UPDATE {db.references_schema}maintable SET pending_payment_hash = NULL "
+        f"WHERE {condition}",
+        values,
+    )
+    return result.rowcount == 1
+
+
 async def clear_allowance_error(allowance_id: str) -> None:
     """Manually clear error information for an allowance"""
     await db.execute(

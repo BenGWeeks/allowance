@@ -22,7 +22,7 @@ A schedule of type Sweep remaining balance moves what is left in one wallet into
 
 Only sats that were in the source wallet before the scheduled time are moved. Sats received at or after it stay, even when the sweep runs late or is retried, so a top-up at 09:00 is never taken by an 08:55 sweep. "Leave sats received in the last N minutes" also keeps sats that arrived shortly before the scheduled time. "Sweep at most" caps each sweep; the rest stays and the log records `sweep_capped`.
 
-An occurrence with nothing old to move (or under 1 sat) is recorded as Nothing to sweep: no invoice, no payment, no retry. A sweep that was not sent, for example because the person spent sats between the balance check and the payment, is retried with a fresh balance. Never name a sweep with the prefix `zaplie:`; Zaplie's sync uses that prefix for its own top-up rows.
+An occurrence with nothing old to move (or under 1 sat) is recorded as Nothing to sweep: no invoice, no payment, no retry. A sweep that was not sent, for example because the person spent sats between the balance check and the payment, is retried with a fresh balance. Do not sweep a wallet that pays scheduled payments: they would fail for lack of funds. If another tool manages its schedules by a name prefix, give sweep rows a different prefix, for example `sweep:<id>`.
 
 == Networking
 
